@@ -11,7 +11,29 @@ import {
 } from "ai";
 import { z } from "zod";
 
-export class ChatAgent extends AIChatAgent<Env> {
+const USER_REMINDER_PREFIX = "user-reminder:";
+
+type StudyGoal = {
+  course: string;
+  minutesPerWeek: number;
+};
+
+type ChatState = {
+  goals: StudyGoal[];
+};
+
+type ReminderTask = {
+  id: string;
+  description: string;
+  type: Schedule<string>["type"];
+  payload: string;
+};
+
+export class ChatAgent extends AIChatAgent<Env, ChatState> {
+  initialState: ChatState = {
+    goals: []
+  };
+
   // Wait for MCP connections to restore after hibernation before processing messages
   waitForMcpConnections = true;
 
@@ -43,13 +65,31 @@ export class ChatAgent extends AIChatAgent<Env> {
     await this.removeMcpServer(serverId);
   }
 
+  @callable()
+  async setStudyGoal(course: string, minutesPerWeek: number) {
+    const goals = [...this.state.goals];
+
+    goals.push({ course, minutesPerWeek });
+
+    this.setState({
+      ...this.state,
+      goals
+    });
+
+    return `Saved study goal for ${course}: ${minutesPerWeek} minutes/week`;
+  }
+
   async onChatMessage(_onFinish: unknown, options?: OnChatMessageOptions) {
     const mcpTools = this.mcp.getAITools();
     const workersai = createWorkersAI({ binding: this.env.AI });
 
     const result = streamText({
       model: workersai("@cf/zai-org/glm-4.7-flash"),
-      system: `You are a helpful assistant. You can check the weather, get the user's timezone, run calculations, and schedule tasks.
+      system: `You are a helpful study assistant. You can help users save study goals, manage study goals, create study plans, get their timezone when needed, run calculations, and schedule tasks.
+
+You MUST check existing study goals before creating new plans.
+Use available tools when relevant.
+When a user asks to save or update a study goal, use the available study goal tools.
 
 ${getSchedulePrompt({ date: new Date() })}
 
@@ -63,31 +103,34 @@ If the user asks to schedule a task, use the schedule tool to schedule the task.
         // MCP tools from connected servers
         ...mcpTools,
 
-        // Server-side tool: runs automatically on the server
-        getWeather: tool({
-          description: "Get the current weather for a city",
-          inputSchema: z.object({
-            city: z.string().describe("City name")
-          }),
-          execute: async ({ city }) => {
-            // Replace with a real weather API in production
-            const conditions = ["sunny", "cloudy", "rainy", "snowy"];
-            const temp = Math.floor(Math.random() * 30) + 5;
-            return {
-              city,
-              temperature: temp,
-              condition:
-                conditions[Math.floor(Math.random() * conditions.length)],
-              unit: "celsius"
-            };
-          }
-        }),
-
         // Client-side tool: no execute function — the browser handles it
         getUserTimezone: tool({
           description:
             "Get the user's timezone from their browser. Use this when you need to know the user's local time.",
           inputSchema: z.object({})
+        }),
+
+        getStudyGoals: tool({
+          description: "Retrieve all saved study goals",
+          inputSchema: z.object({}),
+          execute: async () => {
+            return this.state.goals ?? [];
+          }
+        }),
+
+        setStudyGoal: tool({
+          description: "Save a study goal for a course in minutes per week",
+          inputSchema: z.object({
+            course: z.string().describe("Course or subject name"),
+            minutesPerWeek: z
+              .number()
+              .int()
+              .positive()
+              .describe("Target study time per week in minutes")
+          }),
+          execute: async ({ course, minutesPerWeek }) => {
+            return await this.setStudyGoal(course, minutesPerWeek);
+          }
         }),
 
         // Approval tool: requires user confirmation before executing
@@ -139,7 +182,11 @@ If the user asks to schedule a task, use the schedule tool to schedule the task.
                     : null;
             if (!input) return "Invalid schedule type";
             try {
-              this.schedule(input, "executeTask", description);
+              this.schedule(
+                input,
+                "executeTask",
+                `${USER_REMINDER_PREFIX}${description}`
+              );
               return `Task scheduled: "${description}" (${when.type}: ${input})`;
             } catch (error) {
               return `Error scheduling task: ${error}`;
@@ -148,21 +195,27 @@ If the user asks to schedule a task, use the schedule tool to schedule the task.
         }),
 
         getScheduledTasks: tool({
-          description: "List all tasks that have been scheduled",
+          description: "List all study reminders that have been scheduled",
           inputSchema: z.object({}),
           execute: async () => {
-            const tasks = this.getSchedules();
-            return tasks.length > 0 ? tasks : "No scheduled tasks found.";
+            const tasks = this.getUserReminderSchedules();
+            return tasks.length > 0 ? tasks : "No scheduled study reminders found.";
           }
         }),
 
         cancelScheduledTask: tool({
-          description: "Cancel a scheduled task by its ID",
+          description: "Cancel a scheduled study reminder by its ID",
           inputSchema: z.object({
             taskId: z.string().describe("The ID of the task to cancel")
           }),
           execute: async ({ taskId }) => {
             try {
+              const taskExists = this.getUserReminderSchedules().some(
+                (task) => task.id === taskId
+              );
+              if (!taskExists) {
+                return `No study reminder found for task ${taskId}.`;
+              }
               this.cancelSchedule(taskId);
               return `Task ${taskId} cancelled.`;
             } catch (error) {
@@ -179,8 +232,12 @@ If the user asks to schedule a task, use the schedule tool to schedule the task.
   }
 
   async executeTask(description: string, _task: Schedule<string>) {
+    const reminderDescription = description.startsWith(USER_REMINDER_PREFIX)
+      ? description.slice(USER_REMINDER_PREFIX.length)
+      : description;
+
     // Do the actual work here (send email, call API, etc.)
-    console.log(`Executing scheduled task: ${description}`);
+    console.log(`Executing scheduled task: ${reminderDescription}`);
 
     // Notify connected clients via a broadcast event.
     // We use broadcast() instead of saveMessages() to avoid injecting
@@ -189,10 +246,22 @@ If the user asks to schedule a task, use the schedule tool to schedule the task.
     this.broadcast(
       JSON.stringify({
         type: "scheduled-task",
-        description,
+        description: reminderDescription,
         timestamp: new Date().toISOString()
       })
     );
+  }
+
+  private getUserReminderSchedules(): ReminderTask[] {
+    return this.getSchedules()
+      .filter((task) => typeof task.payload === "string")
+      .filter((task) => task.payload.startsWith(USER_REMINDER_PREFIX))
+      .map((task) => ({
+        id: task.id,
+        description: task.payload.slice(USER_REMINDER_PREFIX.length),
+        type: task.type,
+        payload: task.payload
+      }));
   }
 }
 
